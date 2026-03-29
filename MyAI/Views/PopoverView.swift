@@ -39,19 +39,32 @@ struct PopoverView: View {
 
             Spacer()
 
+            // 清空历史消息按钮
             Button {
-                if #available(macOS 14, *) {
-                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-                } else {
-                    NSApp.sendAction(Selector(("showPreferencesWindow:")), to: nil, from: nil)
-                }
-                // 将设置窗口置前
-                NSApp.activate(ignoringOtherApps: true)
+                appState.clearMessages()
             } label: {
-                Image(systemName: "gear")
+                Image(systemName: "trash")
                     .font(.title3)
             }
             .buttonStyle(.plain)
+            .help("清空历史消息")
+
+            if #available(macOS 14, *) {
+                SettingsLink {
+                    Image(systemName: "gear")
+                        .font(.title3)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    NSApp.sendAction(Selector(("showPreferencesWindow:")), to: nil, from: nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                } label: {
+                    Image(systemName: "gear")
+                        .font(.title3)
+                }
+                .buttonStyle(.plain)
+            }
 
             Button {
                 NSApplication.shared.terminate(nil)
@@ -72,7 +85,9 @@ struct PopoverView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
-                    if appState.messages.isEmpty {
+                    if appState.isLoadingMessages {
+                        loadingView
+                    } else if appState.messages.isEmpty {
                         emptyState
                     } else {
                         ForEach(appState.messages) { message in
@@ -84,7 +99,7 @@ struct PopoverView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
             }
-            .onChange(of: appState.messages.count) { _ in
+            .onChange(of: appState.messages.count) { _, _ in
                 if let lastId = appState.messages.last?.id {
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo(lastId, anchor: .bottom)
@@ -92,6 +107,19 @@ struct PopoverView: View {
                 }
             }
         }
+    }
+    
+    private var loadingView: some View {
+        VStack(spacing: 12) {
+            Spacer()
+            ProgressView()
+                .scaleEffect(1.5)
+            Text("正在加载历史消息...")
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var emptyState: some View {
@@ -124,25 +152,25 @@ struct PopoverView: View {
             }
 
             // 音量级别指示器
-            if appState.isRecording {
+            if appState.isTalkMode {
                 AudioLevelBar(level: appState.audioLevel)
                     .frame(height: 6)
                     .padding(.horizontal, 16)
             }
 
             HStack(spacing: 16) {
-                // 录音按钮
+                // 录音按钮（全双工模式）
                 Button {
                     NotificationCenter.default.post(name: .toggleRecording, object: nil)
                 } label: {
                     ZStack {
                         Circle()
-                            .fill(appState.isRecording ? Color.red : Color.accentColor)
+                            .fill(appState.isTalkMode ? Color.green : Color.accentColor)
                             .frame(width: 44, height: 44)
-                            .scaleEffect(appState.isRecording ? 1.0 + CGFloat(appState.audioLevel) * 0.15 : 1.0)
+                            .scaleEffect(appState.isTalkMode ? 1.0 + CGFloat(appState.audioLevel) * 0.15 : 1.0)
                             .animation(.easeOut(duration: 0.1), value: appState.audioLevel)
 
-                        Image(systemName: appState.isRecording ? "stop.fill" : "mic.fill")
+                        Image(systemName: appState.isTalkMode ? "mic.circle.fill" : "mic.slash.fill")
                             .font(.title3)
                             .foregroundColor(.white)
                     }
@@ -150,7 +178,7 @@ struct PopoverView: View {
                 .buttonStyle(.plain)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(appState.isRecording ? "点击停止录音" : "点击开始对话")
+                    Text(appState.isTalkMode ? "全双工对话中" : "点击开启对话")
                         .font(.subheadline)
                     Text(appState.statusText.isEmpty ? "快捷键: ⌥Space" : appState.statusText)
                         .font(.caption2)
@@ -203,6 +231,21 @@ struct AudioLevelBar: View {
                     .fill(levelColor)
                     .frame(width: geo.size.width * CGFloat(level))
                     .animation(.easeOut(duration: 0.08), value: level)
+                    
+                // 添加音频波形效果
+                HStack(spacing: 2) {
+                    ForEach(0..<10, id: \.self) {
+                        index in
+                        let barLevel = min(1.0, level * 1.2 - Float(index) * 0.1)
+                        if barLevel > 0 {
+                            RoundedRectangle(cornerRadius: 1)
+                                .fill(levelColor.opacity(0.8))
+                                .frame(width: 3, height: geo.size.height * CGFloat(barLevel))
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 2)
             }
         }
     }

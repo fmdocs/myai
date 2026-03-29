@@ -22,6 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 迁移旧设置
         appState.migrateSettingsIfNeeded()
+        // 加载对话历史
+        appState.loadMessages()
         // 创建菜单栏图标
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
@@ -89,12 +91,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func toggleRecording() {
-        if appState.isRecording {
-            pipeline?.stopListening()
-            print("[App] 停止录音")
-        } else {
+        // 全双工模式：麦克风始终开启，按钮控制是否响应语音
+        appState.isTalkMode.toggle()
+        if appState.isTalkMode {
             pipeline?.startListening()
-            print("[App] 开始录音")
+            appState.statusText = "对话中..."
+            print("[App] 全双工模式 ON")
+        } else {
+            pipeline?.stopListening()
+            pipeline?.interruptPlayback()
+            appState.statusText = "已暂停"
+            print("[App] 全双工模式 OFF")
         }
     }
 
@@ -102,6 +109,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             pipeline = try VoicePipeline(appState: appState)
             appState.statusText = "就绪"
+            // 自动开启全双工模式
+            pipeline?.startListening()
+            appState.isTalkMode = true
+            print("[App] 自动启动全双工模式")
         } catch {
             appState.statusText = "初始化失败: \(error.localizedDescription)"
         }

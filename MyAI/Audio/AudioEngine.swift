@@ -5,7 +5,7 @@ import Accelerate
 final class AudioEngine {
     private let engine = AVAudioEngine()
     private let sampleRate: Double = 16000
-    private let bufferSize: AVAudioFrameCount = 4096 // 较大 buffer 保证采集稳定
+    private let bufferSize: AVAudioFrameCount = 1024 // 降低缓冲区大小，提高实时性并减少内存占用
 
     /// 音频数据回调: (samples: [Float])
     var onAudioBuffer: (([Float]) -> Void)?
@@ -61,7 +61,7 @@ final class AudioEngine {
 
             // 先计算原始 buffer 能量用于调试
             self.logRawCounter += 1
-            if self.logRawCounter % 50 == 1 {
+            if self.logRawCounter % 200 == 1 {  // 降低日志频率，从每 50 次改为每 200 次
                 let rawSamples = self.bufferToFloats(buffer)
                 let rawEnergy = rawSamples.reduce(Float(0)) { $0 + $1 * $1 } / Float(max(rawSamples.count, 1))
                 let maxVal = rawSamples.max() ?? 0
@@ -180,34 +180,32 @@ final class AudioEngine {
         }
 
         // 如果格式变了，重新连接 playerNode
-        if currentPlaybackFormat?.sampleRate != format.sampleRate
-            || currentPlaybackFormat?.channelCount != format.channelCount {
+        let needReconnect = currentPlaybackFormat == nil ||
+            abs(currentPlaybackFormat!.sampleRate - format.sampleRate) > 0.1 ||
+            currentPlaybackFormat!.channelCount != format.channelCount
+
+        if needReconnect {
             playerNode.stop()
+
+            // 不停止 engine，只断开 playerNode
             engine.disconnectNodeOutput(playerNode)
             engine.connect(playerNode, to: engine.mainMixerNode, format: format)
             currentPlaybackFormat = format
             print("[AudioEngine] playerNode 重连: \(format.sampleRate)Hz ch\(format.channelCount)")
         }
 
-        // 确保 engine 在运行
-        if !engine.isRunning {
-            do {
-                try engine.start()
-            } catch {
-                print("[AudioEngine] engine 启动失败: \(error)")
-                completion?()
-                return
-            }
-        }
-
         playerNode.scheduleBuffer(buffer) {
-            completion?()
+            DispatchQueue.main.async {
+                completion?()
+            }
         }
 
         if !playerNode.isPlaying {
             playerNode.play()
         }
+
         isPlaying = true
+        print("[AudioEngine] 开始播放: \(samples.count) samples, \(sampleRate)Hz")
     }
 
     /// 停止播放并清空队列
@@ -241,3 +239,4 @@ final class AudioEngine {
         }
     }
 }
+

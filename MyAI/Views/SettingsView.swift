@@ -14,8 +14,8 @@ struct SettingsView: View {
                 .tabItem { Label("LLM", systemImage: "brain") }
             ttsSettings
                 .tabItem { Label("TTS", systemImage: "speaker.wave.2") }
-            modelFileSettings
-                .tabItem { Label("模型文件", systemImage: "folder") }
+            modelInfoSettings
+                .tabItem { Label("模型信息", systemImage: "info.circle") }
         }
         .frame(width: 520, height: 420)
     }
@@ -31,16 +31,6 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.radioGroup)
-
-                if appState.vadBackend == VADBackend.sherpaOnnx.rawValue {
-                    modelStatusRow("Silero VAD", file: "vad/silero_vad.onnx")
-                    HStack {
-                        Text("阈值")
-                        Slider(value: $appState.vadThreshold, in: 0.1...0.9, step: 0.05)
-                        Text(String(format: "%.2f", appState.vadThreshold))
-                            .monospacedDigit().frame(width: 40)
-                    }
-                }
 
                 if appState.vadBackend == VADBackend.energy.rawValue {
                     HStack {
@@ -82,9 +72,11 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.radioGroup)
 
-                if appState.asrBackend == ASRBackend.sherpaOnnx.rawValue {
-                    modelStatusRow("SenseVoice", file: "asr/model.int8.onnx")
-                    modelStatusRow("Tokens", file: "asr/tokens.txt")
+                if appState.asrBackend == ASRBackend.mlx.rawValue {
+                    TextField("HuggingFace 模型仓库", text: $appState.asrModelRepo)
+                        .textFieldStyle(.roundedBorder)
+                    Text("默认: mlx-community/GLM-ASR-Nano-2512-4bit")
+                        .font(.caption).foregroundColor(.secondary)
                 }
 
                 if appState.asrBackend == ASRBackend.appleSpeech.rawValue {
@@ -138,9 +130,11 @@ struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 80)
                 }
-                Toggle("启用思考模式 (Qwen3 thinking)", isOn: $appState.llmEnableThinking)
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("启用思考模式 (Qwen3 thinking)", isOn: $appState.llmEnableThinking)
                     Text("关闭后响应更快，适合日常对话")
                         .font(.caption).foregroundColor(.secondary)
+                }
             }
 
             Section("系统提示词") {
@@ -165,20 +159,28 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.radioGroup)
 
-                if appState.ttsBackend == TTSBackend.sherpaOnnx.rawValue {
-                    modelStatusRow("MeloTTS", file: "tts/model.onnx")
+                if appState.ttsBackend == TTSBackend.mlx.rawValue {
+                    TextField("HuggingFace 模型仓库", text: $appState.ttsModelRepo)
+                        .textFieldStyle(.roundedBorder)
+                    Text("默认: mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit")
+                        .font(.caption).foregroundColor(.secondary)
+
+                    Picker("音色预设", selection: $appState.ttsVoice) {
+                        ForEach(AppState.voicePresets, id: \.name) { preset in
+                            Text(preset.name).tag(preset.instruct)
+                        }
+                    }
+
+                    TextField("自定义音色描述", text: $appState.ttsVoice, axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .lineLimit(2...3)
+                        .font(.caption)
+
                     HStack {
                         Text("语速")
                         Slider(value: $appState.ttsSpeed, in: 0.5...2.0, step: 0.1)
                         Text(String(format: "%.1f", appState.ttsSpeed))
                             .monospacedDigit().frame(width: 30)
-                    }
-                    HStack {
-                        Text("Speaker ID")
-                        Spacer()
-                        TextField("", value: $appState.ttsSpeakerId, format: .number)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 60)
                     }
                 }
 
@@ -197,24 +199,50 @@ struct SettingsView: View {
         .padding()
     }
 
-    // MARK: - Model Files
+    // MARK: - Model Info
 
-    private var modelFileSettings: some View {
+    private var modelInfoSettings: some View {
         Form {
-            Section("Sherpa-ONNX 模型文件目录") {
-                let modelsDir = VoicePipeline.modelsDirectory()
-                Text(modelsDir)
-                    .font(.caption).foregroundColor(.secondary).textSelection(.enabled)
-                Button("在 Finder 中打开") {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: modelsDir))
+            Section("对话历史") {
+                HStack {
+                    Text("历史消息数量")
+                    Spacer()
+                    if appState.isLoadingMessages {
+                        ProgressView()
+                            .scaleEffect(0.8)
+                        Text("加载中...")
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text("\(appState.messages.count) 条")
+                            .foregroundColor(.secondary)
+                    }
+                }
+                
+                Button("清空历史消息") {
+                    appState.clearMessages()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(appState.isLoadingMessages)
+            }
+            
+            Section("MLX Audio") {
+                Text("使用 Apple MLX 框架在 Apple Silicon 上运行")
+                    .font(.caption).foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("ASR 模型: \(appState.asrModelRepo)")
+                        .font(.caption).textSelection(.enabled)
+                    Text("TTS 模型: \(appState.ttsModelRepo)")
+                        .font(.caption).textSelection(.enabled)
                 }
             }
 
-            Section("模型状态") {
-                modelStatusRow("VAD (Silero)", file: "vad/silero_vad.onnx")
-                modelStatusRow("ASR (SenseVoice)", file: "asr/model.int8.onnx")
-                modelStatusRow("ASR Tokens", file: "asr/tokens.txt")
-                modelStatusRow("TTS (MeloTTS)", file: "tts/model.onnx")
+            Section("模型缓存") {
+                let cacheDir = NSHomeDirectory() + "/Library/Caches/com.myai.assistant"
+                Text(cacheDir)
+                    .font(.caption).foregroundColor(.secondary).textSelection(.enabled)
+                Button("在 Finder 中打开") {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: cacheDir))
+                }
             }
 
             Section("快捷键") {
@@ -236,18 +264,5 @@ struct SettingsView: View {
     private var restartHint: some View {
         Text("更改后端后需重新开始录音才能生效")
             .font(.caption).foregroundColor(.orange)
-    }
-
-    private func modelStatusRow(_ name: String, file: String) -> some View {
-        let path = (VoicePipeline.modelsDirectory() as NSString).appendingPathComponent(file)
-        let exists = FileManager.default.fileExists(atPath: path)
-        return HStack {
-            Text(name)
-            Spacer()
-            Image(systemName: exists ? "checkmark.circle.fill" : "xmark.circle")
-                .foregroundColor(exists ? .green : .red)
-            Text(exists ? "已就绪" : "未安装")
-                .font(.caption).foregroundColor(.secondary)
-        }
     }
 }

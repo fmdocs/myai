@@ -3,7 +3,7 @@ import Foundation
 /// 对话管理器 — 维护对话历史、系统提示词、上下文窗口
 final class ConversationManager {
     private var history: [ChatMessage] = []
-    private let maxHistoryRounds: Int = 5
+    private let maxHistoryRounds: Int = 3 // 减少历史轮数，避免发送过多token
 
     var systemPrompt: ChatMessage = ChatMessage(
         role: .system,
@@ -11,7 +11,7 @@ final class ConversationManager {
         你是一个友好的 AI 助手，运行在用户的 Mac 电脑上。你擅长日常聊天和简单问答。
         请用简洁自然的中文回答，语气亲切但不啰嗦。
         如果用户的话很短或含糊，给出简短回应即可。
-        不要使用 Markdown 格式，用纯文本回答，因为你的回答会被语音朗读出来。
+        不要使用 Markdown格式，用纯文本回答，不要添加包含表情符号的内容，因为你的回答会被语音朗读出来。
         """
     )
 

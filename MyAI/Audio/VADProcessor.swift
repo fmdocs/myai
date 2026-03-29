@@ -1,19 +1,21 @@
 import Foundation
 
-/// Silero VAD 处理器 — 通过 sherpa-onnx 的 VAD API 实现
-/// 检测语音段起止，过滤背景噪音
+/// VAD 处理器 — 基于能量的语音活动检测
+/// 支持全双工模式：持续监听，自动分段
 final class VADProcessor {
     enum State: String {
         case silence = "静音"
         case speech = "说话"
+        case processing = "处理中"  // 正在处理上一轮对话
     }
 
     struct Config {
         var threshold: Float = 0.5
-        var minSpeechDurationSeconds: Float = 0.15
-        var minSilenceDurationSeconds: Float = 0.4
+        var minSpeechDurationSeconds: Float = 0.25  // 增加最小语音时长
+        var minSilenceDurationSeconds: Float = 0.6  // 增加最小静音时长
         var sampleRate: Int = 16000
-        var speechEnergyThreshold: Float = 0.0003
+        var speechEnergyThreshold: Float = 0.0006  // 提高能量阈值，减少误触发
+        var autoTriggerSilenceSeconds: Float = 3.0  // 增加全双工模式的静音触发时间
     }
 
     private var config: Config
@@ -21,11 +23,15 @@ final class VADProcessor {
     private var speechBuffer: [Float] = []
     private var speechSampleCount: Int = 0   // 连续语音的样本数
     private var silenceSampleCount: Int = 0   // 连续静音的样本数
-    private var vadWrapper: SherpaOnnxVadWrapper?
 
-    /// 原始音频环形缓冲 — 保留最近 N 秒音频，确保 flush 时总有数据
+    /// 原始音频环形缓冲 — 保留最近 N 秒音频
     private var rawRingBuffer: [Float] = []
     private let maxRingBufferSamples: Int  // sampleRate * maxSeconds
+
+    /// 全双工模式：麦克风持续开启，自动分段触发
+    private var isTalkMode = false
+    private var autoTriggerTimer: DispatchSourceTimer?
+    private var lastTriggerTime: Date = Date()
 
     /// 检测到完整语音段的回调
     var onSpeechSegment: (([Float]) -> Void)?
@@ -36,49 +42,67 @@ final class VADProcessor {
 
     init(config: Config = Config()) {
         self.config = config
-        self.maxRingBufferSamples = config.sampleRate * 30  // 保留最多 30 秒
+        self.maxRingBufferSamples = config.sampleRate * 3  // 保留最多 3 秒，减少内存占用（从 10 秒优化）
     }
 
-    /// 初始化 sherpa-onnx VAD 模型
-    func initialize(modelPath: String) throws {
-        vadWrapper = try SherpaOnnxVadWrapper(
-            modelPath: modelPath,
-            threshold: config.threshold,
-            minSpeechDuration: config.minSpeechDurationSeconds,
-            minSilenceDuration: config.minSilenceDurationSeconds,
-            sampleRate: config.sampleRate
-        )
+    /// 设置全双工模式
+    func setTalkMode(_ enabled: Bool) {
+        queue.async { [self] in
+            self.isTalkMode = enabled
+            if enabled {
+                print("[VAD] 全双工模式已启用，静音超时=\(config.autoTriggerSilenceSeconds)秒")
+                startAutoTriggerTimer()
+            } else {
+                print("[VAD] 全双工模式已关闭")
+                stopAutoTriggerTimer()
+            }
+        }
+    }
+
+    private func startAutoTriggerTimer() {
+        stopAutoTriggerTimer()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 0.5, repeating: 0.5)  // 每 0.5 秒检查一次
+        timer.setEventHandler { [weak self] in
+            self?.checkAutoTrigger()
+        }
+        timer.resume()
+        autoTriggerTimer = timer
+    }
+
+    private func stopAutoTriggerTimer() {
+        autoTriggerTimer?.cancel()
+        autoTriggerTimer = nil
+    }
+
+    private func checkAutoTrigger() {
+        guard isTalkMode, state != .processing else { return }
+
+        let now = Date()
+        let timeSinceLastTrigger = now.timeIntervalSince(lastTriggerTime)
+        let minSilenceSeconds = Double(config.autoTriggerSilenceSeconds)
+        let bufferDuration = Double(speechBuffer.count) / Double(config.sampleRate)
+
+        // 每 100 次检查打印一次日志（避免日志过多）
+        if Int(now.timeIntervalSince1970 * 2) % 100 == 0 {
+            print("[VAD] 🔍 检查触发: 静音\(String(format: "%.1f", timeSinceLastTrigger))秒, 语音缓冲\(String(format: "%.1f", bufferDuration))秒, state=\(state.rawValue)")
+        }
+
+        // 检查是否满足自动触发条件：静音超时且有语音数据
+        if timeSinceLastTrigger >= minSilenceSeconds && !speechBuffer.isEmpty {
+            print("[VAD] ⏰ 自动触发 (静音\(String(format: "%.1f", timeSinceLastTrigger))秒, 语音段\(String(format: "%.1f", bufferDuration))秒)")
+            emitSegment(autoTriggered: true)
+        }
     }
 
     /// 处理音频 chunk — 线程安全
     func process(samples: [Float]) {
         queue.async { [self] in
-            if let vad = vadWrapper {
-                processWithSherpaVAD(samples: samples, vad: vad)
-            } else {
-                processWithEnergyVAD(samples: samples)
-            }
+            processWithEnergyVAD(samples: samples)
         }
     }
 
-    private func processWithSherpaVAD(samples: [Float], vad: SherpaOnnxVadWrapper) {
-        vad.acceptWaveform(samples: samples)
-
-        while vad.hasSpeechSegment() {
-            if let segment = vad.getSpeechSegment() {
-                let oldState = state
-                state = .speech
-                if oldState != .speech {
-                    onStateChange?(.speech)
-                }
-                onSpeechSegment?(segment)
-                state = .silence
-                onStateChange?(.silence)
-            }
-        }
-    }
-
-    /// 基于能量的简单 VAD（回退方案）
+    /// 基于能量的 VAD
     private var logCounter = 0
     private func processWithEnergyVAD(samples: [Float]) {
         // 累积到环形缓冲
@@ -94,9 +118,9 @@ final class VADProcessor {
         let minSpeechSamples = Int(config.minSpeechDurationSeconds * Float(config.sampleRate))
         let minSilenceSamples = Int(config.minSilenceDurationSeconds * Float(config.sampleRate))
 
-        // 每30次回调打日志
+        // 每 200 次回调打日志，减少日志输出频率
         logCounter += 1
-        if logCounter % 30 == 0 {
+        if logCounter % 200 == 0 {
             print("[VAD] energy=\(String(format: "%.6f", energy)) speech=\(isSpeech) state=\(state.rawValue) buf=\(speechBuffer.count) speechSamples=\(speechSampleCount) silenceSamples=\(silenceSampleCount)")
         }
 
@@ -108,12 +132,17 @@ final class VADProcessor {
                 if speechSampleCount >= minSpeechSamples {
                     state = .speech
                     silenceSampleCount = 0
-                    print("[VAD] → 检测到语音开始")
+                    // 重置自动触发计时器，从语音开始时间重新计算
+                    lastTriggerTime = Date()
+                    print("[VAD] → 检测到语音开始，重置触发计时器")
                     onStateChange?(.speech)
                 }
             } else {
                 speechSampleCount = 0
-                speechBuffer.removeAll()
+                // 在全双工模式下，不清空 speechBuffer，允许连续说话
+                if !isTalkMode {
+                    speechBuffer.removeAll()
+                }
             }
 
         case .speech:
@@ -122,27 +151,65 @@ final class VADProcessor {
                 silenceSampleCount = 0
             } else {
                 silenceSampleCount += samples.count
+
+                // 检查是否满足静音时长（全双工和普通模式都适用）
                 if silenceSampleCount >= minSilenceSamples {
-                    emitSegment()
+                    emitSegment()  // 自动触发
                 }
             }
+
+        case .processing:
+            // 正在处理上一轮对话，忽略新音频
+            break
         }
     }
 
-    private func emitSegment() {
+    private func emitSegment(autoTriggered: Bool = false) {
         let segment = speechBuffer
         let duration = Float(segment.count) / Float(config.sampleRate)
-        print("[VAD] ✓ 语音段完成: \(segment.count) samples (\(String(format: "%.1f", duration))秒)")
-        speechBuffer.removeAll()
-        rawRingBuffer.removeAll()  // 已发出，清空环形缓冲
-        speechSampleCount = 0
-        silenceSampleCount = 0
-        state = .silence
-        onStateChange?(.silence)
+        print("[VAD] ✓ 语音段完成: \(segment.count) samples (\(String(format: "%.1f", duration))秒) \(autoTriggered ? "[自动触发]" : "[静音触发]")")
+
+        // 在全双工模式下，不清空状态，保持监听
+        if isTalkMode {
+            state = .processing  // 标记正在处理，避免重复触发
+            lastTriggerTime = Date()
+        } else {
+            speechBuffer.removeAll()
+            rawRingBuffer.removeAll()
+            speechSampleCount = 0
+            silenceSampleCount = 0
+            state = .silence
+            onStateChange?(.silence)
+        }
+
         if segment.count > config.sampleRate / 5 {
             onSpeechSegment?(segment)
         } else {
             print("[VAD] ⚠ 语音段太短，丢弃")
+            if isTalkMode {
+                // 太短，清空 buffer 并回到监听
+                speechBuffer.removeAll()
+                rawRingBuffer.removeAll()
+                speechSampleCount = 0
+                silenceSampleCount = 0
+                state = .silence
+                onStateChange?(.silence)
+            }
+        }
+    }
+
+    /// 完成一轮对话处理，恢复监听（由 VoicePipeline 调用）
+    func resumeListening() {
+        queue.async { [self] in
+            guard isTalkMode else { return }
+            print("[VAD] 处理完成，恢复监听")
+            speechBuffer.removeAll()
+            rawRingBuffer.removeAll()
+            speechSampleCount = 0
+            silenceSampleCount = 0
+            state = .silence
+            onStateChange?(.silence)
+            lastTriggerTime = Date()
         }
     }
 

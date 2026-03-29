@@ -6,7 +6,7 @@ name: MyAI
 options:
   bundleIdPrefix: com.myai
   deploymentTarget:
-    macOS: "13.0"
+    macOS: "14.0"
   xcodeVersion: "15.0"
 
 targets:
@@ -30,9 +30,16 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.myai.assistant
         PRODUCT_NAME: MyAI
-        SWIFT_OBJC_BRIDGING_HEADER: MyAI/Bridging/SherpaOnnx-Bridging-Header.h
-        MACOSX_DEPLOYMENT_TARGET: "13.0"
-        # sherpa-onnx 链接配置（编译 sherpa-onnx 后取消注释）
-        # LIBRARY_SEARCH_PATHS: "$(PROJECT_DIR)/third_party/sherpa-onnx/build-swift-macos/install/lib"
-        # HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/third_party/sherpa-onnx/build-swift-macos/install/include"
-        # OTHER_LDFLAGS: "-lsherpa-onnx -lonnxruntime -lc++"
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+    dependencies:
+      - package: mlx-audio-swift
+        product: MLXAudioSTT
+      - package: mlx-audio-swift
+        product: MLXAudioCore
+      - package: mlx-audio-swift
+        product: MLXAudioTTS
+
+packages:
+  mlx-audio-swift:
+    url: https://github.com/Blaizzy/mlx-audio-swift.git
+    branch: main

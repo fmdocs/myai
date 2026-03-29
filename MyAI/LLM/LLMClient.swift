@@ -37,33 +37,74 @@ final class LLMClient {
     func chatStream(messages: [ChatMessage]) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             Task {
-                do {
-                    let request = try buildRequest(messages: messages)
-                    print("[LLM] 请求: \(request.url?.absoluteString ?? "nil")")
-                    let (bytes, response) = try await session.bytes(for: request)
-
-                    guard let httpResponse = response as? HTTPURLResponse,
-                          (200...299).contains(httpResponse.statusCode) else {
-                        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-                        print("[LLM] ✗ HTTP 错误: \(statusCode)")
-                        continuation.finish(throwing: LLMError.httpError(statusCode))
-                        return
-                    }
-                    print("[LLM] HTTP \(httpResponse.statusCode)，开始接收流...")
-
-                    for try await line in bytes.lines {
+                let maxRetries = 1 // 减少重试次数，避免重复请求
+                var retryCount = 0
+                
+                while retryCount < maxRetries {
+                    do {
+                        // 检查是否已被取消
                         if Task.isCancelled {
                             continuation.finish()
                             return
                         }
-                        if let token = parseLine(line) {
-                            continuation.yield(token)
+                        
+                        let request = try buildRequest(messages: messages)
+                        // 打印完整的请求内容
+                        print("[LLM] 请求: \(request.url?.absoluteString ?? "nil") (尝试 \(retryCount + 1)/\(maxRetries))")
+                        print("[LLM] 消息数量: \(messages.count)")
+                        for (index, message) in messages.enumerated() {
+                            print("[LLM] 消息 \(index): \(message.role.rawValue) - \(message.content.count) 字符")
+                        }
+                        // 估算token数（粗略估算：1 token ≈ 4 字符）
+                        let totalChars = messages.reduce(0) { $0 + $1.content.count }
+                        let estimatedTokens = totalChars / 4
+                        print("[LLM] 估算token数: \(estimatedTokens)")
+                        
+                        // 添加超时处理
+                        let timeoutTask = Task {
+                            try await Task.sleep(nanoseconds: 60 * 1_000_000_000) // 60秒超时
+                            throw LLMError.timeout
+                        }
+                        
+                        let (bytes, response) = try await withThrowingTaskGroup(of: (URLSession.AsyncBytes, URLResponse).self) {
+                            group in
+                            group.addTask { try await self.session.bytes(for: request) }
+                            group.addTask { try await timeoutTask.value; fatalError("Timeout should have thrown an error") }
+                            let result = try await group.next()!
+                            timeoutTask.cancel()
+                            return result
+                        }
+
+                        guard let httpResponse = response as? HTTPURLResponse,
+                              (200...299).contains(httpResponse.statusCode) else {
+                            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+                            print("[LLM] ✗ HTTP 错误: \(statusCode)")
+                            throw LLMError.httpError(statusCode)
+                        }
+                        print("[LLM] HTTP \(httpResponse.statusCode)，开始接收流...")
+
+                        for try await line in bytes.lines {
+                            if Task.isCancelled {
+                                continuation.finish()
+                                return
+                            }
+                            if let token = parseLine(line) {
+                                continuation.yield(token)
+                            }
+                        }
+                        continuation.finish()
+                        return
+                    } catch {
+                        print("[LLM] ✗ 请求失败: \(error)")
+                        retryCount += 1
+                        if retryCount < maxRetries {
+                            print("[LLM] 重试中... (\(retryCount)/\(maxRetries))")
+                            try await Task.sleep(nanoseconds: 2 * 1_000_000_000) // 2秒后重试
+                        } else {
+                            continuation.finish(throwing: error)
+                            return
                         }
                     }
-                    continuation.finish()
-                } catch {
-                    print("[LLM] ✗ 请求失败: \(error)")
-                    continuation.finish(throwing: error)
                 }
             }
         }
@@ -138,13 +179,18 @@ final class LLMClient {
     }
 
     /// 解析 OpenAI SSE 格式: data: {"choices":[{"delta":{"content":"..."}}]}
-    /// 也支持 Qwen3 的 reasoning_content 字段
+    /// 支持 Qwen3 的 reasoning_content 字段和 <!-- thinking --> 标签
     private var isThinking = false
+    private var thinkingBuffer = ""
     private func parseOpenAILine(_ line: String) -> String? {
         guard line.hasPrefix("data: ") else { return nil }
         let jsonStr = String(line.dropFirst(6))
         if jsonStr == "[DONE]" {
+            if isThinking {
+                print("[LLM] ⚠ 流结束但仍在思考中，丢弃思考内容")
+            }
             isThinking = false
+            thinkingBuffer = ""
             return nil
         }
 
@@ -159,17 +205,47 @@ final class LLMClient {
         if let _ = delta["reasoning_content"] as? String {
             if !isThinking {
                 isThinking = true
-                print("[LLM] Qwen3 思考中...")
+                print("[LLM] Qwen3 思考中 (reasoning_content)...")
             }
             return nil  // 跳过思考内容
         }
 
         if let content = delta["content"] as? String {
+            thinkingBuffer += content
+
             if isThinking {
-                isThinking = false
-                print("[LLM] Qwen3 思考完成，开始输出回复")
+                // 正在思考中，只检查结束标签
+                if let thinkEnd = thinkingBuffer.range(of: "</thinking>") {
+                    thinkingBuffer = String(thinkingBuffer[thinkEnd.upperBound...])
+                    isThinking = false
+                    print("[LLM] Qwen3 思考完成，开始输出回复")
+                    // 返回思考标签后的内容
+                    if !thinkingBuffer.isEmpty {
+                        let result = thinkingBuffer
+                        thinkingBuffer = ""
+                        return result
+                    }
+                    return nil
+                }
+                return nil  // 仍在思考，不返回
+            } else {
+                // 正常模式，检查是否有思考开始标签
+                if let thinkStart = thinkingBuffer.range(of: "<!-- thinking -->") {
+                    let before = String(thinkingBuffer[thinkingBuffer.startIndex..<thinkStart.lowerBound])
+                    thinkingBuffer = String(thinkingBuffer[thinkStart.upperBound...])
+                    isThinking = true
+                    print("[LLM] Qwen3 思考中 (content tag)...")
+                    // 返回思考标签之前的内容（如果有）
+                    if !before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        return before
+                    }
+                    return nil
+                }
+                // 正常内容
+                let result = thinkingBuffer
+                thinkingBuffer = ""
+                return result.isEmpty ? nil : result
             }
-            return content
         }
 
         return nil
@@ -193,12 +269,14 @@ enum LLMError: Error, LocalizedError {
     case invalidURL
     case httpError(Int)
     case noResponse
+    case timeout
 
     var errorDescription: String? {
         switch self {
         case .invalidURL: return "无效的 API 地址"
         case .httpError(let code): return "HTTP 错误: \(code)"
         case .noResponse: return "LLM 无响应"
+        case .timeout: return "请求超时"
         }
     }
 }

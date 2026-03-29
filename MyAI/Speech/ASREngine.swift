@@ -2,10 +2,11 @@ import Foundation
 import Speech
 import AVFoundation
 
-/// ASR 引擎 — sherpa-onnx SenseVoice 或 Apple Speech 回退
+/// ASR 引擎 — MLX Audio (GLMASR) 或 Apple Speech 回退
 final class ASREngine {
-    private var wrapper: SherpaOnnxASRWrapper?
+    private var wrapper: MLXAudioASRWrapper?
     private let sampleRate: Int = 16000
+    private var isInitialized = false
 
     /// Apple Speech 识别器（回退方案）
     private var speechRecognizer: SFSpeechRecognizer?
@@ -14,58 +15,42 @@ final class ASREngine {
 
     init() {}
 
-    func initialize(modelsDir: String) throws {
-        // 优先使用 int8 量化模型，回退到 float 模型
-        let fm = FileManager.default
-        let int8Path = (modelsDir as NSString).appendingPathComponent("asr/model.int8.onnx")
-        let floatPath = (modelsDir as NSString).appendingPathComponent("asr/model.onnx")
-        let tokensPath = (modelsDir as NSString).appendingPathComponent("asr/tokens.txt")
-
-        let modelPath: String
-        if fm.fileExists(atPath: int8Path) {
-            modelPath = int8Path
-            print("[ASR] 使用 int8 模型: \(int8Path)")
-        } else if fm.fileExists(atPath: floatPath) {
-            let attrs = try? fm.attributesOfItem(atPath: floatPath)
-            let size = attrs?[.size] as? Int ?? 0
-            if size > 100_000 {
-                modelPath = floatPath
-                print("[ASR] 使用 float 模型: \(floatPath)")
-            } else {
-                throw SherpaError.modelNotFound("model.onnx 是别名文件，请放置 model.int8.onnx")
-            }
-        } else {
-            throw SherpaError.modelNotFound(int8Path)
-        }
-
-        guard fm.fileExists(atPath: tokensPath) else {
-            throw SherpaError.modelNotFound(tokensPath)
-        }
-
-        wrapper = try SherpaOnnxASRWrapper(
-            modelPath: modelPath,
-            tokensPath: tokensPath,
-            sampleRate: sampleRate
-        )
+    /// 初始化 MLX Audio ASR 模型（异步，因为需要加载模型）
+    func initialize(modelRepo: String) async throws {
+        print("[ASR] 初始化 MLX Audio，模型仓库: \(modelRepo)")
+        let asrWrapper = MLXAudioASRWrapper()
+        try await asrWrapper.initialize(modelRepo: modelRepo)
+        self.wrapper = asrWrapper
+        self.isInitialized = true
+        print("[ASR] MLX Audio 已加载")
     }
 
     /// 初始化 Apple Speech 作为回退
     func initializeAppleSpeech(language: String = "zh-Hans") {
+        // 创建识别器
         speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: language))
         if let sr = speechRecognizer, sr.isAvailable {
             useAppleSpeech = true
-            print("[ASR] Apple Speech 已就绪 (中文)")
+            print("[ASR] Apple Speech 已就绪 (\(language))")
         } else {
             print("[ASR] Apple Speech 不可用")
         }
 
+        // 请求授权（只请求一次，避免重复 XPC 通信）
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
-            self?.speechAuthorized = (status == .authorized)
-            print("[ASR] Apple Speech 授权: \(status.rawValue)")
+            DispatchQueue.main.async {
+                self?.speechAuthorized = (status == .authorized)
+                print("[ASR] Apple Speech 授权：\(status.rawValue)")
+            }
         }
     }
 
-    /// 同步识别（仅 sherpa-onnx）
+    /// 模型是否已就绪
+    var isReady: Bool {
+        return isInitialized
+    }
+
+    /// 同步识别（仅 MLX Audio）
     func recognize(samples: [Float]) -> String {
         if let wrapper = wrapper {
             return wrapper.recognize(samples: samples, sampleRate: sampleRate)
@@ -76,9 +61,12 @@ final class ASREngine {
 
     /// 异步识别（支持 Apple Speech 回退）
     func recognizeAsync(samples: [Float], completion: @escaping (String) -> Void) {
-        // 优先 sherpa-onnx
+        // 优先 MLX Audio
         if let wrapper = wrapper {
-            completion(wrapper.recognize(samples: samples, sampleRate: sampleRate))
+            DispatchQueue.global(qos: .userInitiated).async {
+                let text = wrapper.recognize(samples: samples, sampleRate: self.sampleRate)
+                completion(text)
+            }
             return
         }
 

@@ -5,13 +5,13 @@ import Combine
 
 enum VADBackend: String, CaseIterable, Identifiable {
     case energy = "能量检测"
-    case sherpaOnnx = "Sherpa-ONNX (Silero)"
+    case mlx = "MLX Audio (SmartTurn)"
     var id: String { rawValue }
 }
 
 enum ASRBackend: String, CaseIterable, Identifiable {
     case appleSpeech = "Apple Speech"
-    case sherpaOnnx = "Sherpa-ONNX (SenseVoice)"
+    case mlx = "MLX Audio (Qwen3-ASR)"
     var id: String { rawValue }
 }
 
@@ -24,7 +24,7 @@ enum LLMAPIFormat: String, CaseIterable, Identifiable {
 enum TTSBackend: String, CaseIterable, Identifiable {
     case disabled = "关闭"
     case system = "系统语音 (AVSpeech)"
-    case sherpaOnnx = "Sherpa-ONNX (MeloTTS)"
+    case mlx = "MLX Audio (Qwen3-TTS)"
     var id: String { rawValue }
 }
 
@@ -41,19 +41,22 @@ final class AppState: ObservableObject {
     @Published var status: AssistantStatus = .idle
     @Published var statusText: String = "初始化中..."
     @Published var isRecording: Bool = false
+    @Published var isTalkMode: Bool = false  // 全双工模式：麦克风始终开启，自动响应
     @Published var messages: [ChatMessage] = []
     @Published var currentTranscript: String = ""
     @Published var audioLevel: Float = 0  // 0.0 ~ 1.0 音量级别
+    @Published var isLoadingMessages: Bool = false  // 加载历史消息的状态
 
     // --- VAD 设置 ---
     @AppStorage("vadBackend") var vadBackend: String = VADBackend.energy.rawValue
-    @AppStorage("vadThreshold") var vadThreshold: Double = 0.5
+    @AppStorage("vadThreshold") var vadThreshold: Double = 0.3  // 降低灵敏度，更容易检测到语音
     @AppStorage("vadSpeechThreshold") var vadSpeechThreshold: Double = 0.0003
-    @AppStorage("vadMinSpeechDuration") var vadMinSpeechDuration: Double = 0.15
-    @AppStorage("vadMinSilenceDuration") var vadMinSilenceDuration: Double = 0.4
+    @AppStorage("vadMinSpeechDuration") var vadMinSpeechDuration: Double = 0.1  // 降低最小语音时长，更快响应
+    @AppStorage("vadMinSilenceDuration") var vadMinSilenceDuration: Double = 0.3  // 降低静音时长，更快判断结束
 
     // --- ASR 设置 ---
     @AppStorage("asrBackend") var asrBackend: String = ASRBackend.appleSpeech.rawValue
+    @AppStorage("asrModelRepo") var asrModelRepo: String = "/Users/mac/.cache/models/Qwen3-ASR-1.7B-8bit"
     @AppStorage("asrLanguage") var asrLanguage: String = "zh-Hans"
 
     // --- LLM 设置 ---
@@ -64,15 +67,37 @@ final class AppState: ObservableObject {
     @AppStorage("llmTemperature") var llmTemperature: Double = 0.7
     @AppStorage("llmMaxTokens") var llmMaxTokens: Int = 2048
     @AppStorage("llmEnableThinking") var llmEnableThinking: Bool = false
-    @AppStorage("llmSystemPrompt") var llmSystemPrompt: String = "你是一个有帮助的中文AI助手，回答简洁明了。"
+    @AppStorage("llmSystemPrompt") var llmSystemPrompt: String = "你是一个有帮助的中文 AI 助手，回答简洁明了。"
 
     // --- TTS 设置 ---
     @AppStorage("ttsBackend") var ttsBackend: String = TTSBackend.system.rawValue
+    @AppStorage("ttsModelRepo") var ttsModelRepo: String = "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit"
     @AppStorage("ttsSpeakerId") var ttsSpeakerId: Int = 0
-    @AppStorage("ttsSpeed") var ttsSpeed: Double = 1.0
+    @AppStorage("ttsSpeed") var ttsSpeed: Double = 0.7  // 降低 30%，正常偏慢语速
+    @AppStorage("ttsVoice") var ttsVoice: String = "温柔的年轻中国女性，说话清晰自然"
 
-    /// 修正旧缓存值（@AppStorage 会保留旧值）
+    /// 音色预设列表
+    static let voicePresets: [(name: String, instruct: String)] = [
+        ("温柔女声", "温柔的年轻中国女性，说话清晰自然"),
+        ("知性女声", "成熟知性的中国女性，语调优雅自信"),
+        ("活力男声", "充满活力的年轻中国男性，声音明亮有感染力"),
+        ("磁性男声", "低沉稳重的中国男性，声音浑厚有磁性"),
+        ("可爱童声", "天真可爱的小女孩声音，说话活泼有趣"),
+    ]
+
+    /// 修正旧缓存值
     func migrateSettingsIfNeeded() {
+        // sherpaOnnx → mlx
+        if vadBackend == "Sherpa-ONNX (Silero)" {
+            vadBackend = VADBackend.energy.rawValue
+        }
+        if asrBackend == "Sherpa-ONNX (SenseVoice)" {
+            asrBackend = ASRBackend.mlx.rawValue
+        }
+        if ttsBackend == "Sherpa-ONNX (MeloTTS)" {
+            ttsBackend = TTSBackend.system.rawValue
+        }
+
         if llmEndpoint == "http://localhost:11434" {
             llmEndpoint = "http://localhost:8000"
             print("[AppState] 已迁移 endpoint → http://localhost:8000")
@@ -94,11 +119,74 @@ final class AppState: ObservableObject {
 
     func addMessage(_ message: ChatMessage) {
         messages.append(message)
+        saveMessages()
     }
 
     func updateLastAssistantMessage(_ text: String) {
         if let index = messages.lastIndex(where: { $0.role == .assistant }) {
             messages[index].content = text
+            saveMessages()
         }
+    }
+
+    // MARK: - 对话历史持久化
+    
+    @MainActor
+    private var messagesFilePath: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let appDir = appSupport.appendingPathComponent("MyAI")
+        try? FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        return appDir.appendingPathComponent("messages.json")
+    }
+    
+    func loadMessages() {
+        // 在后台异步加载，避免阻塞 UI
+        isLoadingMessages = true
+        
+        // 捕获 messagesFilePath 的值（避免在后台访问 @MainActor 属性）
+        let filePath = messagesFilePath
+        
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            
+            do {
+                let data = try Data(contentsOf: filePath)
+                let decoder = JSONDecoder()
+                let loadedMessages = try decoder.decode([ChatMessage].self, from: data)
+                
+                // 限制加载的消息数量，避免过多
+                let messagesToLoad = min(loadedMessages.count, 100)
+                let recentMessages = Array(loadedMessages.suffix(messagesToLoad))
+                
+                DispatchQueue.main.async {
+                    self.messages = recentMessages
+                    self.isLoadingMessages = false
+                    print("[AppState] 已加载 \(recentMessages.count) 条对话记录（共 \(loadedMessages.count) 条）")
+                }
+            } catch {
+                print("[AppState] 加载对话记录失败：\(error)")
+                DispatchQueue.main.async {
+                    self.messages = []
+                    self.isLoadingMessages = false
+                }
+            }
+        }
+    }
+    
+    func saveMessages() {
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .prettyPrinted
+            let data = try encoder.encode(messages)
+            try data.write(to: messagesFilePath)
+            print("[AppState] 已保存 \(messages.count) 条对话记录")
+        } catch {
+            print("[AppState] 保存对话记录失败: \(error)")
+        }
+    }
+    
+    func clearMessages() {
+        messages = []
+        saveMessages()
     }
 }
