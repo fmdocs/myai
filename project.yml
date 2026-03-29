@@ -1,0 +1,38 @@
+# xcodegen 项目配置
+# 安装: brew install xcodegen
+# 使用: cd /path/to/myai && xcodegen generate
+
+name: MyAI
+options:
+  bundleIdPrefix: com.myai
+  deploymentTarget:
+    macOS: "13.0"
+  xcodeVersion: "15.0"
+
+targets:
+  MyAI:
+    type: application
+    platform: macOS
+    sources:
+      - path: MyAI
+        excludes:
+          - "**/*.entitlements"
+          - "**/Info.plist"
+    info:
+      path: MyAI/Info.plist
+      properties:
+        LSUIElement: true
+        NSMicrophoneUsageDescription: "MyAI 需要使用麦克风进行语音输入"
+        NSSpeechRecognitionUsageDescription: "MyAI 需要使用语音识别将您的语音转换为文字"
+    entitlements:
+      path: MyAI/MyAI.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.myai.assistant
+        PRODUCT_NAME: MyAI
+        SWIFT_OBJC_BRIDGING_HEADER: MyAI/Bridging/SherpaOnnx-Bridging-Header.h
+        MACOSX_DEPLOYMENT_TARGET: "13.0"
+        # sherpa-onnx 链接配置（编译 sherpa-onnx 后取消注释）
+        # LIBRARY_SEARCH_PATHS: "$(PROJECT_DIR)/third_party/sherpa-onnx/build-swift-macos/install/lib"
+        # HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/third_party/sherpa-onnx/build-swift-macos/install/include"
+        # OTHER_LDFLAGS: "-lsherpa-onnx -lonnxruntime -lc++"
