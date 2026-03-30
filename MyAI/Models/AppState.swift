@@ -46,6 +46,7 @@ final class AppState: ObservableObject {
     @Published var currentTranscript: String = ""
     @Published var audioLevel: Float = 0  // 0.0 ~ 1.0 音量级别
     @Published var isLoadingMessages: Bool = false  // 加载历史消息的状态
+    private var isLoadingMessagesInProgress: Bool = false  // 防止重复加载
 
     // --- VAD 设置 ---
     @AppStorage("vadBackend") var vadBackend: String = VADBackend.energy.rawValue
@@ -75,6 +76,7 @@ final class AppState: ObservableObject {
     @AppStorage("ttsSpeakerId") var ttsSpeakerId: Int = 0
     @AppStorage("ttsSpeed") var ttsSpeed: Double = 0.7  // 降低 30%，正常偏慢语速
     @AppStorage("ttsVoice") var ttsVoice: String = "温柔的年轻中国女性，说话清晰自然"
+    @AppStorage("ttsMuted") var ttsMuted: Bool = false  // 静音模式，不播放语音
 
     /// 音色预设列表
     static let voicePresets: [(name: String, instruct: String)] = [
@@ -140,27 +142,30 @@ final class AppState: ObservableObject {
     }
     
     func loadMessages() {
-        // 在后台异步加载，避免阻塞 UI
+        guard !isLoadingMessagesInProgress else {
+            print("[AppState] 消息正在加载中，跳过重复调用")
+            return
+        }
+        isLoadingMessagesInProgress = true
         isLoadingMessages = true
-        
-        // 捕获 messagesFilePath 的值（避免在后台访问 @MainActor 属性）
+
         let filePath = messagesFilePath
-        
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            
+
             do {
                 let data = try Data(contentsOf: filePath)
                 let decoder = JSONDecoder()
                 let loadedMessages = try decoder.decode([ChatMessage].self, from: data)
-                
-                // 限制加载的消息数量，避免过多
+
                 let messagesToLoad = min(loadedMessages.count, 100)
                 let recentMessages = Array(loadedMessages.suffix(messagesToLoad))
-                
+
                 DispatchQueue.main.async {
                     self.messages = recentMessages
                     self.isLoadingMessages = false
+                    self.isLoadingMessagesInProgress = false
                     print("[AppState] 已加载 \(recentMessages.count) 条对话记录（共 \(loadedMessages.count) 条）")
                 }
             } catch {
@@ -168,6 +173,7 @@ final class AppState: ObservableObject {
                 DispatchQueue.main.async {
                     self.messages = []
                     self.isLoadingMessages = false
+                    self.isLoadingMessagesInProgress = false
                 }
             }
         }
@@ -188,5 +194,35 @@ final class AppState: ObservableObject {
     func clearMessages() {
         messages = []
         saveMessages()
+    }
+
+    func exportMessages() -> URL? {
+        let dateFormatter = DateFormatter()
+        dateFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+
+        var markdown = "# 对话记录导出\n\n"
+        markdown += "导出时间: \(dateFormatter.string(from: Date()))\n\n"
+        markdown += "---\n\n"
+
+        for message in messages {
+            let roleName = message.role == .user ? "用户" : "助手"
+            let timeStr = dateFormatter.string(from: message.timestamp)
+            markdown += "### [\(timeStr)] \(roleName)\n\n"
+            markdown += "\(message.content)\n\n"
+            markdown += "---\n\n"
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+        let fileName = "MyAI_对话记录_\(DateFormatter.localizedString(from: Date(), dateStyle: .short, timeStyle: .short).replacingOccurrences(of: "/", with: "-")).md"
+        let fileURL = tempDir.appendingPathComponent(fileName)
+
+        do {
+            try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
+            print("[AppState] 对话记录已导出到: \(fileURL.path)")
+            return fileURL
+        } catch {
+            print("[AppState] 导出对话记录失败: \(error)")
+            return nil
+        }
     }
 }

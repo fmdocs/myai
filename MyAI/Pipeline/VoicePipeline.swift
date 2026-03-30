@@ -208,12 +208,14 @@ final class VoicePipeline: ObservableObject {
         // 设置用户讲完回调（基于静音检测）
         streamingASR?.onSpeechCompleted = { [weak self] text in
             guard let self = self, !text.isEmpty else { return }
-            
+
             print("[Pipeline] 全双工模式：用户讲完 '\(text)'")
-            
-            DispatchQueue.main.async {
+
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                let isMutedValue = self.appState?.ttsMuted ?? false
                 self.appState?.currentTranscript = ""
-                self.handleDuplexUserInput(text)
+                self.handleDuplexUserInput(text, isMuted: isMutedValue)
             }
         }
         
@@ -244,20 +246,21 @@ final class VoicePipeline: ObservableObject {
     }
     
     /// 处理全双工模式的用户输入
-    private func handleDuplexUserInput(_ text: String) {
+    private func handleDuplexUserInput(_ text: String, isMuted: Bool) {
         guard !text.isEmpty else { return }
-        
+
         print("[Pipeline] 处理全双工用户输入: '\(text)'")
-        
+
         // 取消之前的 LLM 任务
         currentLLMTask?.cancel()
-        
+
         Task { @MainActor [weak self] in
             self?.appState?.status = .thinking
             self?.appState?.statusText = "正在思考..."
             self?.appState?.addMessage(ChatMessage(role: .user, content: text))
         }
-        
+
+        let isMutedCopy = isMuted
         currentLLMTask = Task.detached { [weak self] in
             guard let self = self else { return }
             
@@ -294,23 +297,31 @@ final class VoicePipeline: ObservableObject {
                     if let sentenceEnd = self.findSentenceEnd(sentenceBuffer) {
                         let sentence = String(sentenceBuffer[sentenceBuffer.startIndex..<sentenceEnd])
                         sentenceBuffer = String(sentenceBuffer[sentenceEnd...])
-                        
+
                         if !sentence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            await MainActor.run {
-                                self.appState?.status = .speaking
+                            if isMutedCopy {
+                                print("[Pipeline] TTS 静音模式，仅显示文字")
+                            } else {
+                                await MainActor.run {
+                                    self.appState?.status = .speaking
+                                }
+                                await self.speakText(sentence, isMuted: false)
                             }
-                            await self.speakText(sentence)
                         }
                     }
                 }
-                
+
                 // 处理剩余的句子
                 let remaining = sentenceBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !remaining.isEmpty && !Task.isCancelled {
-                    await MainActor.run {
-                        self.appState?.status = .speaking
+                    if isMutedCopy {
+                        print("[Pipeline] TTS 静音模式，跳过剩余文本")
+                    } else {
+                        await MainActor.run {
+                            self.appState?.status = .speaking
+                        }
+                        await self.speakText(remaining, isMuted: false)
                     }
-                    await self.speakText(remaining)
                 }
                 
                 // 完成
@@ -374,9 +385,11 @@ final class VoicePipeline: ObservableObject {
     }
 
     /// 测试 LLM 连接 — 绕过音频，直接发消息
+    @MainActor
     func testLLM() {
         print("[Pipeline] === 测试 LLM 连接 ===")
-        processWithLLM(userText: "你好，请用一句话介绍你自己")
+        let isMuted = self.appState?.ttsMuted ?? false
+        processWithLLM(userText: "你好，请用一句话介绍你自己", isMuted: isMuted)
     }
 
     // MARK: - Private Setup
@@ -529,47 +542,51 @@ final class VoicePipeline: ObservableObject {
             appState?.currentTranscript = ""
         }
 
-        asr.recognizeAsync(samples: samples) { [weak self] text in
+        Task { @MainActor [weak self] in
             guard let self = self else { return }
-            let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            print("[Pipeline] ASR 原始结果: '\(text)' (cleaned: '\(cleaned)' length=\(cleaned.count))")
+            let isMuted = self.appState?.ttsMuted ?? false
+            self.asr.recognizeAsync(samples: samples) { [weak self] text in
+                guard let self = self else { return }
+                let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                print("[Pipeline] ASR 原始结果: '\(text)' (cleaned: '\(cleaned)' length=\(cleaned.count))")
 
-            // 过滤无效结果
-            let isEmpty = cleaned.isEmpty
-            let isFallback = cleaned.hasPrefix("[语音")
-            let isTooShort = cleaned.count <= 1 && !isEmpty
-            let isOnlySpecialTokens = !isEmpty && cleaned.allSatisfy({ "<|>".contains($0) })
+                // 过滤无效结果
+                let isEmpty = cleaned.isEmpty
+                let isFallback = cleaned.hasPrefix("[语音")
+                let isTooShort = cleaned.count <= 1 && !isEmpty
+                let isOnlySpecialTokens = !isEmpty && cleaned.allSatisfy({ "<|>".contains($0) })
 
-            guard !isEmpty && !isFallback && !isTooShort && !isOnlySpecialTokens else {
-                print("[Pipeline] ⚠ ASR 返回无效结果: empty=\(isEmpty) fallback=\(isFallback) tooShort=\(isTooShort) specialOnly=\(isOnlySpecialTokens) raw='\(cleaned)'")
-                Task { @MainActor in
-                    let isTalkMode = self.appState?.isTalkMode ?? false
-                    self.appState?.status = isTalkMode ? .listening : .idle
-                    self.appState?.statusText = "未检测到有效语音"
-                    // 在全双工模式下，不调用 LLM
-                    if isTalkMode {
-                        print("[Pipeline] 全双工模式：ASR 无效，不调用 LLM，恢复监听")
+                guard !isEmpty && !isFallback && !isTooShort && !isOnlySpecialTokens else {
+                    print("[Pipeline] ⚠ ASR 返回无效结果: empty=\(isEmpty) fallback=\(isFallback) tooShort=\(isTooShort) specialOnly=\(isOnlySpecialTokens) raw='\(cleaned)'")
+                    Task { @MainActor in
+                        let isTalkMode = self.appState?.isTalkMode ?? false
+                        self.appState?.status = isTalkMode ? .listening : .idle
+                        self.appState?.statusText = "未检测到有效语音"
+                        // 在全双工模式下，不调用 LLM
+                        if isTalkMode {
+                            print("[Pipeline] 全双工模式：ASR 无效，不调用 LLM，恢复监听")
+                        }
                     }
+                    return
                 }
-                return
-            }
 
-            Task { @MainActor in
-                self.appState?.currentTranscript = text
-                self.appState?.statusText = "正在思考..."
-                self.appState?.addMessage(ChatMessage(role: .user, content: text))
-            }
+                Task { @MainActor in
+                    self.appState?.currentTranscript = text
+                    self.appState?.statusText = "正在思考..."
+                    self.appState?.addMessage(ChatMessage(role: .user, content: text))
+                }
 
-            // 3. LLM 生成 + TTS 播放
-            print("[Pipeline] 开始调用 LLM...")
-            Task { @MainActor in
-                self.appState?.statusText = "正在思考..."
+                // 3. LLM 生成 + TTS 播放
+                print("[Pipeline] 开始调用 LLM...")
+                Task { @MainActor in
+                    self.appState?.statusText = "正在思考..."
+                }
+                self.processWithLLM(userText: text, isMuted: isMuted)
             }
-            self.processWithLLM(userText: text)
         }
     }
 
-    private func processWithLLM(userText: String) {
+    private func processWithLLM(userText: String, isMuted: Bool) {
         print("[Pipeline] processWithLLM: '\(userText)'")
 
         // 每次调用前重新读取 LLM 配置（支持动态修改设置）
@@ -583,7 +600,8 @@ final class VoicePipeline: ObservableObject {
 
         // 取消之前的任务
         currentLLMTask?.cancel()
-        
+
+        let isMutedCopy = isMuted
         currentLLMTask = Task.detached { [weak self] in
             guard let self = self else {
                 print("[Pipeline] ⚠ self 已释放，中止 LLM")
@@ -635,18 +653,26 @@ final class VoicePipeline: ObservableObject {
 
                         if !sentence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             print("[Pipeline] 句子完成，送 TTS: '\(sentence.prefix(30))'")
-                            await MainActor.run {
-                                self.appState?.status = .speaking
-                                self.appState?.statusText = "正在合成语音..."
+                            if isMutedCopy {
+                                print("[Pipeline] TTS 静音模式，仅显示文字")
+                            } else {
+                                await MainActor.run {
+                                    self.appState?.status = .speaking
+                                    self.appState?.statusText = "正在合成语音..."
+                                }
+                                self.speakText(sentence, isMuted: false)
                             }
-                            self.speakText(sentence)
                         }
                     }
                 }
 
                 // 处理剩余文本
                 if !Task.isCancelled && !sentenceBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    self.speakText(sentenceBuffer)
+                    if isMutedCopy {
+                        print("[Pipeline] TTS 静音模式，跳过剩余文本播放")
+                    } else {
+                        self.speakText(sentenceBuffer, isMuted: false)
+                    }
                 }
 
                 self.conversation.addAssistantMessage(fullResponse)
@@ -680,14 +706,18 @@ final class VoicePipeline: ObservableObject {
         }
     }
 
-    private func speakText(_ text: String) {
+    private func speakText(_ text: String, isMuted: Bool) {
         guard cachedConfig.ttsBackend != TTSBackend.disabled.rawValue else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
         print("[Pipeline] speakText: '\(trimmed.prefix(50))' backend=\(cachedConfig.ttsBackend)")
 
-        // 在外部捕获所需值，避免 Task 内部访问 self
+        if isMuted {
+            print("[Pipeline] TTS 静音模式，跳过播放: '\(trimmed.prefix(30))'")
+            return
+        }
+
         let ttsBackend = cachedConfig.ttsBackend
         let ttsSpeed = Float(cachedConfig.ttsSpeed)
         let ttsVoice = cachedConfig.ttsVoice
@@ -722,7 +752,7 @@ final class VoicePipeline: ObservableObject {
                         }
                     }
                 }
-                } else {
+            } else {
                     // MLX TTS 不可用，回退系统 TTS
                     print("[Pipeline] MLX TTS 不可用，回退系统语音: '\(trimmed.prefix(30))'")
                     await MainActor.run {
@@ -742,8 +772,9 @@ final class VoicePipeline: ObservableObject {
     private func processPendingSentences() {
         guard !pendingSentences.isEmpty && !isSpeaking else { return }
         let next = pendingSentences.removeFirst()
+        let isMuted = self.appState?.ttsMuted ?? false
         print("[Pipeline] 处理排队句子: '\(next.prefix(30))'")
-        speakText(next)
+        speakText(next, isMuted: isMuted)
     }
 
     /// 打断当前 LLM 生成和 TTS 播放

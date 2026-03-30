@@ -49,6 +49,16 @@ struct PopoverView: View {
             .buttonStyle(.plain)
             .help("清空历史消息")
 
+            Button {
+                appState.ttsMuted.toggle()
+            } label: {
+                Image(systemName: appState.ttsMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .font(.title3)
+                    .foregroundColor(appState.ttsMuted ? .orange : .secondary)
+            }
+            .buttonStyle(.plain)
+            .help(appState.ttsMuted ? "取消静音" : "静音（不播放语音）")
+
             if #available(macOS 14, *) {
                 SettingsLink {
                     Image(systemName: "gear")

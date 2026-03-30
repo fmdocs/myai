@@ -95,56 +95,91 @@ struct SettingsView: View {
     // MARK: - LLM
 
     private var llmSettings: some View {
-        Form {
-            Section("LLM 后端") {
-                Picker("API 格式", selection: $appState.llmAPIFormat) {
-                    ForEach(LLMAPIFormat.allCases) { f in
-                        Text(f.rawValue).tag(f.rawValue)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Group {
+                    Text("LLM 后端")
+                        .font(.headline)
+                    Picker("API 格式", selection: $appState.llmAPIFormat) {
+                        ForEach(LLMAPIFormat.allCases) { f in
+                            Text(f.rawValue).tag(f.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Group {
+                    Text("连接配置")
+                        .font(.headline)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("API 地址")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        TextField("http://localhost:8080/v1", text: $appState.llmEndpoint)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("模型名称")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        TextField("gpt-4o, qwen3", text: $appState.llmModel)
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("API Key（可选）")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        SecureField("", text: $appState.llmAPIKey)
+                            .textFieldStyle(.roundedBorder)
                     }
                 }
-                .pickerStyle(.radioGroup)
-            }
 
-            Section("连接") {
-                TextField("API 地址", text: $appState.llmEndpoint)
-                    .textFieldStyle(.roundedBorder)
-                TextField("模型名称", text: $appState.llmModel)
-                    .textFieldStyle(.roundedBorder)
-                HStack {
-                    SecureField("API Key（可选）", text: $appState.llmAPIKey)
-                        .textFieldStyle(.roundedBorder)
-                }
-            }
+                Group {
+                    Text("生成参数")
+                        .font(.headline)
 
-            Section("参数") {
-                HStack {
-                    Text("Temperature")
+                    HStack {
+                        Text("Temperature")
+                        Spacer()
+                        Text(String(format: "%.1f", appState.llmTemperature))
+                            .monospacedDigit()
+                            .foregroundColor(.secondary)
+                    }
                     Slider(value: $appState.llmTemperature, in: 0...2.0, step: 0.1)
-                    Text(String(format: "%.1f", appState.llmTemperature))
-                        .monospacedDigit().frame(width: 30)
-                }
-                HStack {
-                    Text("最大 Tokens")
-                    Spacer()
-                    TextField("", value: $appState.llmMaxTokens, format: .number)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 80)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Toggle("启用思考模式 (Qwen3 thinking)", isOn: $appState.llmEnableThinking)
-                    Text("关闭后响应更快，适合日常对话")
-                        .font(.caption).foregroundColor(.secondary)
-                }
-            }
 
-            Section("系统提示词") {
-                TextEditor(text: $appState.llmSystemPrompt)
-                    .font(.body)
-                    .frame(height: 60)
-                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.secondary.opacity(0.3)))
+                    HStack {
+                        Text("最大 Tokens")
+                        Spacer()
+                        TextField("", value: $appState.llmMaxTokens, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 100)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("启用思考模式", isOn: $appState.llmEnableThinking)
+                        Text("关闭后响应更快，适合日常对话")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Group {
+                    Text("提示词")
+                        .font(.headline)
+                    TextEditor(text: $appState.llmSystemPrompt)
+                        .font(.body)
+                        .frame(height: 80)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+                        )
+                }
             }
+            .padding()
         }
-        .padding()
     }
 
     // MARK: - TTS
@@ -205,54 +240,113 @@ struct SettingsView: View {
         Form {
             Section("对话历史") {
                 HStack {
-                    Text("历史消息数量")
+                    Text("历史消息")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
                     Spacer()
                     if appState.isLoadingMessages {
-                        ProgressView()
-                            .scaleEffect(0.8)
-                        Text("加载中...")
-                            .foregroundColor(.secondary)
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .scaleEffect(0.8)
+                            Text("加载中...")
+                                .foregroundColor(.secondary)
+                        }
                     } else {
                         Text("\(appState.messages.count) 条")
-                            .foregroundColor(.secondary)
+                            .font(.headline)
+                            .foregroundColor(.primary)
                     }
                 }
-                
+
+                Button("导出对话记录") {
+                    if let url = appState.exportMessages() {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(appState.messages.isEmpty || appState.isLoadingMessages)
+                .controlSize(.large)
+
                 Button("清空历史消息") {
                     appState.clearMessages()
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(appState.isLoadingMessages)
+                .controlSize(.large)
             }
-            
-            Section("MLX Audio") {
-                Text("使用 Apple MLX 框架在 Apple Silicon 上运行")
-                    .font(.caption).foregroundColor(.secondary)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("ASR 模型: \(appState.asrModelRepo)")
-                        .font(.caption).textSelection(.enabled)
-                    Text("TTS 模型: \(appState.ttsModelRepo)")
-                        .font(.caption).textSelection(.enabled)
+
+            Section("MLX 本地模型") {
+                Text("使用 Apple MLX 框架在 Apple Silicon 上本地运行")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("ASR 模型")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Text(appState.asrModelRepo)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(8)
+                            .background(Color.secondary.opacity(0.1))
+                            .cornerRadius(6)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("TTS 模型")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Text(appState.ttsModelRepo)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(8)
+                            .background(Color.secondary.opacity(0.1))
+                            .cornerRadius(6)
+                    }
                 }
             }
 
             Section("模型缓存") {
-                let cacheDir = NSHomeDirectory() + "/Library/Caches/com.myai.assistant"
-                Text(cacheDir)
-                    .font(.caption).foregroundColor(.secondary).textSelection(.enabled)
-                Button("在 Finder 中打开") {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: cacheDir))
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("缓存目录")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    let cacheDir = NSHomeDirectory() + "/Library/Caches/com.myai.assistant"
+                    Text(cacheDir)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(8)
+                        .background(Color.secondary.opacity(0.1))
+                        .cornerRadius(6)
+
+                    Button("在 Finder 中打开") {
+                        let cacheDir = NSHomeDirectory() + "/Library/Caches/com.myai.assistant"
+                        NSWorkspace.shared.open(URL(fileURLWithPath: cacheDir))
+                    }
+                    .buttonStyle(.bordered)
                 }
             }
 
             Section("快捷键") {
                 HStack {
                     Text("开始/停止录音")
+                        .font(.subheadline)
                     Spacer()
-                    Text("⌥ Space")
-                        .foregroundColor(.secondary).padding(.horizontal, 8).padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.15))
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                    HStack(spacing: 4) {
+                        Text("⌥")
+                            .font(.system(.body, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color.secondary.opacity(0.15))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                        Text("Space")
+                            .font(.system(.body, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color.secondary.opacity(0.15))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
                 }
             }
         }
