@@ -27,6 +27,17 @@ final class AudioEngine {
 
     init() {
         engine.attach(playerNode)
+        // 预先连接 playerNode 到输出，确保 AEC 有输出参考信号
+        let defaultFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 24000,
+            channels: 1,
+            interleaved: false
+        )
+        if let fmt = defaultFormat {
+            engine.connect(playerNode, to: engine.mainMixerNode, format: fmt)
+            currentPlaybackFormat = fmt
+        }
     }
 
     private var logRawCounter = 0
@@ -36,6 +47,19 @@ final class AudioEngine {
         guard !isCapturing else { return }
 
         let inputNode = engine.inputNode
+
+        // 启用系统级回声消除（AEC）+ 自动增益控制（AGC）+ 噪声抑制（NS）
+        // VoiceProcessingIO 会自动从麦克风信号中减去扬声器播放的信号，
+        // 解决全双工对话中 TTS 声音被麦克风拾取导致循环的问题
+        if !inputNode.isVoiceProcessingEnabled {
+            do {
+                try inputNode.setVoiceProcessingEnabled(true)
+                print("[AudioEngine] ✅ Voice Processing (AEC/AGC/NS) 已启用")
+            } catch {
+                print("[AudioEngine] ⚠️ 无法启用 Voice Processing: \(error.localizedDescription)，继续使用普通模式")
+            }
+        }
+
         let nativeFormat = inputNode.outputFormat(forBus: 0)
 
         print("[AudioEngine] 原生输入格式: sampleRate=\(nativeFormat.sampleRate) channels=\(nativeFormat.channelCount)")
@@ -51,9 +75,17 @@ final class AudioEngine {
         }
         self.targetFormat = tgtFormat
 
-        // 传 nil 让系统用硬件原生格式，避免内部转换导致通道数不匹配崩溃
-        // 转换在回调中按需完成
-        inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: nil) {
+        // 启用 VP 后 inputNode 格式可能变为 0Hz/0ch，
+        // 此时需要用显式目标格式安装 tap
+        let tapFormat: AVAudioFormat?
+        if nativeFormat.sampleRate > 0 && nativeFormat.channelCount > 0 {
+            tapFormat = nil  // 正常格式，让系统用原生格式
+        } else {
+            tapFormat = tgtFormat  // 异常格式，直接用目标 16kHz mono
+            print("[AudioEngine] ⚠️ inputNode 格式异常(\(nativeFormat.sampleRate)Hz/ch\(nativeFormat.channelCount))，使用显式 16kHz mono 格式")
+        }
+
+        inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: tapFormat) {
             [weak self] buffer, _ in
             guard let self = self, let targetFormat = self.targetFormat else { return }
 
